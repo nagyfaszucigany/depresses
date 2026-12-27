@@ -386,6 +386,26 @@ pub fn build(b: *std.Build) void {
         rtl_step.dependOn(&rtl_install.step);
     }
 
+    const unified_step = b.step("unified", "Build the unified JAIDE engine binaries");
+    const unified_programs = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "jaide-unified-prepare", .path = "src/unified/main_prepare.zig" },
+        .{ .name = "jaide-unified-train", .path = "src/unified/main_train.zig" },
+        .{ .name = "jaide-unified-generate", .path = "src/unified/main_generate.zig" },
+        .{ .name = "jaide-unified-eval", .path = "src/unified/main_eval.zig" },
+    };
+    for (unified_programs) |program| {
+        const executable = b.addExecutable(.{
+            .name = program.name,
+            .root_source_file = b.path(program.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        executable.linkLibC();
+        const install = b.addInstallArtifact(executable, .{});
+        unified_step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+    }
+
     const bench_deps = b.createModule(.{
         .root_source_file = b.path("src/_bench_deps.zig"),
         .target = target,
