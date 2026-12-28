@@ -201,6 +201,11 @@ pub const Sample = struct {
     category: u32,
 };
 
+pub const RecordRef = struct {
+    shard: u32,
+    record: u32,
+};
+
 pub const Dataset = struct {
     alloc: std.mem.Allocator,
     index: Index,
@@ -208,7 +213,7 @@ pub const Dataset = struct {
     shards: []?Shard,
     loaded: []bool,
     doc_offsets: [][]u32,
-    category_records: [][]u32,
+    category_records: [][]RecordRef,
 
     pub fn open(alloc: std.mem.Allocator, index_path: []const u8, dir: []const u8) !Dataset {
         var index = try Index.load(alloc, index_path);
@@ -247,15 +252,15 @@ pub const Dataset = struct {
 
     fn buildCategories(self: *Dataset) !void {
         const category_count = cfg.category_names.len;
-        var buckets: []std.ArrayListUnmanaged(u32) = try self.alloc.alloc(std.ArrayListUnmanaged(u32), category_count);
+        var buckets: []std.ArrayListUnmanaged(RecordRef) = try self.alloc.alloc(std.ArrayListUnmanaged(RecordRef), category_count);
         for (buckets) |*b| b.* = .{};
         for (self.index.entries.items, 0..) |entry, shard_id| {
             var r: u32 = 0;
             while (r < entry.records) : (r += 1) {
-                try buckets[@min(entry.category, category_count - 1)].append(self.alloc, (@as(u32, @intCast(shard_id)) << 16) | r);
+                try buckets[@min(entry.category, category_count - 1)].append(self.alloc, .{ .shard = @intCast(shard_id), .record = r });
             }
         }
-        self.category_records = try self.alloc.alloc([]u32, category_count);
+        self.category_records = try self.alloc.alloc([]RecordRef, category_count);
         for (buckets, 0..) |*bucket, i| {
             self.category_records[i] = try bucket.toOwnedSlice(self.alloc);
         }
@@ -280,8 +285,8 @@ pub const Dataset = struct {
         const list = self.category_records[category];
         if (list.len == 0) return .{ .shard = 0, .record = 0, .offset = 0, .length = 0, .category = category };
         const slot_value = list[element % list.len];
-        const shard_id = slot_value >> 16;
-        const record = slot_value & 0xffff;
+        const shard_id = slot_value.shard;
+        const record = slot_value.record;
         const shard_ptr = self.shard(shard_id) catch return .{ .shard = shard_id, .record = record, .offset = 0, .length = 0, .category = category };
         const total = shard_ptr.lengths[record];
         if (total <= window) {
