@@ -24,18 +24,18 @@ pub const Pattern = struct {
 pub const patterns = [_]Pattern{
     Pattern{ .words = &.{ "is", "a" }, .relation = "isa", .cardinality = .single },
     Pattern{ .words = &.{ "is", "an" }, .relation = "isa", .cardinality = .single },
-    Pattern{ .words = &.{ "is" }, .relation = "is", .cardinality = .single },
-    Pattern{ .words = &.{ "has" }, .relation = "has", .cardinality = .multiple },
-    Pattern{ .words = &.{ "contains" }, .relation = "contains", .cardinality = .multiple },
+    Pattern{ .words = &.{"is"}, .relation = "is", .cardinality = .single },
+    Pattern{ .words = &.{"has"}, .relation = "has", .cardinality = .multiple },
+    Pattern{ .words = &.{"contains"}, .relation = "contains", .cardinality = .multiple },
     Pattern{ .words = &.{ "belongs", "to" }, .relation = "belongs", .cardinality = .single },
     Pattern{ .words = &.{ "located", "in" }, .relation = "located", .cardinality = .single },
     Pattern{ .words = &.{ "works", "at" }, .relation = "works", .cardinality = .single },
-    Pattern{ .words = &.{ "created" }, .relation = "created", .cardinality = .multiple },
-    Pattern{ .words = &.{ "owns" }, .relation = "owns", .cardinality = .multiple },
+    Pattern{ .words = &.{"created"}, .relation = "created", .cardinality = .multiple },
+    Pattern{ .words = &.{"owns"}, .relation = "owns", .cardinality = .multiple },
     Pattern{ .words = &.{ "capital", "of" }, .relation = "capital", .cardinality = .single },
-    Pattern{ .words = &.{ "requires" }, .relation = "requires", .cardinality = .multiple },
-    Pattern{ .words = &.{ "causes" }, .relation = "causes", .cardinality = .multiple },
-    Pattern{ .words = &.{ "equals" }, .relation = "equals", .cardinality = .single },
+    Pattern{ .words = &.{"requires"}, .relation = "requires", .cardinality = .multiple },
+    Pattern{ .words = &.{"causes"}, .relation = "causes", .cardinality = .multiple },
+    Pattern{ .words = &.{"equals"}, .relation = "equals", .cardinality = .single },
     Pattern{ .words = &.{"van"}, .relation = "is", .cardinality = .single },
 };
 
@@ -134,6 +134,9 @@ pub const Relational = struct {
     anchor: std.ArrayListUnmanaged(u8) = .{},
     entity_slots: std.StringHashMapUnmanaged(u32) = .{},
     next_entity: u32 = 1,
+    capacity: u32 = 1 << 18,
+    entity_capacity: u32 = 1 << 20,
+    contradictions: u32 = 0,
 
     pub fn init(alloc: std.mem.Allocator) Relational {
         return .{ .alloc = alloc, .fnds = Fnds.init(alloc) };
@@ -173,6 +176,13 @@ pub const Relational = struct {
 
     pub fn entityId(self: *Relational, name: []const u8) !u32 {
         if (self.entity_slots.get(name)) |id| return id;
+        if (self.entity_slots.count() >= self.entity_capacity) {
+            var iterator = self.entity_slots.iterator();
+            while (iterator.next()) |entry| self.alloc.free(entry.key_ptr.*);
+            self.entity_slots.deinit(self.alloc);
+            self.entity_slots = .{};
+            self.next_entity = 1;
+        }
         const id = self.next_entity;
         self.next_entity += 1;
         try self.entity_slots.put(self.alloc, try self.alloc.dupe(u8, name), id);
@@ -188,6 +198,7 @@ pub const Relational = struct {
 
     pub fn commit(self: *Relational, subject: []const u8, predicate: []const u8, object: []const u8, time: u64) !u32 {
         if (subject.len == 0 or object.len == 0) return self.relation_bank;
+        if (self.triples.items.len >= self.capacity) try self.evict(self.capacity / 8);
         const cardinality = cardinalityOf(predicate);
         var version: u32 = 1;
         if (self.by_subject.get(subject)) |list| {
@@ -197,6 +208,7 @@ pub const Relational = struct {
                 if (existing.valid_to <= time) continue;
                 if (cardinality == .single) {
                     if (!std.mem.eql(u8, existing.object, object)) {
+                        if (existing.valid_to == std.math.maxInt(u64)) self.contradictions += 1;
                         existing.valid_to = time;
                     } else {
                         self.relation_bank = existing.relation_id % 1000;
@@ -230,6 +242,43 @@ pub const Relational = struct {
         return self.relation_bank;
     }
 
+    fn evict(self: *Relational, drop: usize) !void {
+        if (drop == 0 or drop >= self.triples.items.len) return;
+        var i: usize = 0;
+        while (i < drop) : (i += 1) {
+            const triple = self.triples.items[i];
+            if (triple.cardinality == .single and triple.valid_to != std.math.maxInt(u64) and self.contradictions > 0) self.contradictions -= 1;
+            self.alloc.free(triple.subject);
+            self.alloc.free(triple.predicate);
+            self.alloc.free(triple.object);
+        }
+        const keep = self.triples.items.len - drop;
+        std.mem.copyForwards(Triple, self.triples.items[0..keep], self.triples.items[drop..]);
+        self.triples.shrinkRetainingCapacity(keep);
+        try self.reindex();
+    }
+
+    fn reindex(self: *Relational) !void {
+        inline for (.{ "by_subject", "by_object", "by_predicate" }) |field| {
+            const map = &@field(self, field);
+            var iterator = map.iterator();
+            while (iterator.next()) |entry| {
+                self.alloc.free(entry.key_ptr.*);
+                entry.value_ptr.deinit(self.alloc);
+            }
+            map.deinit(self.alloc);
+            map.* = .{};
+        }
+        self.fnds.deinit();
+        self.fnds = Fnds.init(self.alloc);
+        for (self.triples.items, 0..) |triple, index_value| {
+            try self.index(&self.by_subject, triple.subject, @intCast(index_value));
+            try self.index(&self.by_object, triple.object, @intCast(index_value));
+            try self.index(&self.by_predicate, triple.predicate, @intCast(index_value));
+            try self.fnds.insert(@intCast(index_value));
+        }
+    }
+
     pub fn at(self: *Relational, subject: []const u8, predicate: []const u8, time: u64) ?[]const u8 {
         const list = self.by_subject.get(subject) orelse return null;
         var best_version: u32 = 0;
@@ -247,29 +296,22 @@ pub const Relational = struct {
         return found;
     }
 
-    pub fn related(self: *Relational, subject: []const u8, out: *std.ArrayListUnmanaged(u32)) !void {
+    pub fn related(self: *Relational, subject: []const u8, time: u64, out: *std.ArrayListUnmanaged(u32), limit: usize) !void {
         out.clearRetainingCapacity();
         const list = self.by_subject.get(subject) orelse return;
-        for (list.items) |index_value| try out.append(self.alloc, index_value);
+        var i: usize = list.items.len;
+        while (i > 0 and out.items.len < limit) {
+            i -= 1;
+            const index_value = list.items[i];
+            const triple = self.triples.items[index_value];
+            if (triple.valid_from > time) continue;
+            if (triple.valid_to <= time) continue;
+            try out.append(self.alloc, index_value);
+        }
     }
 
     pub fn contradictionCount(self: *Relational) u32 {
-        var count: u32 = 0;
-        var i: usize = 0;
-        while (i < self.triples.items.len) : (i += 1) {
-            const a = self.triples.items[i];
-            if (a.valid_to != std.math.maxInt(u64)) continue;
-            var j: usize = i + 1;
-            while (j < self.triples.items.len) : (j += 1) {
-                const b = self.triples.items[j];
-                if (b.valid_to != std.math.maxInt(u64)) continue;
-                if (!std.mem.eql(u8, a.subject, b.subject)) continue;
-                if (!std.mem.eql(u8, a.predicate, b.predicate)) continue;
-                if (a.cardinality != .single) continue;
-                if (!std.mem.eql(u8, a.object, b.object)) count += 1;
-            }
-        }
-        return count;
+        return self.contradictions;
     }
 
     pub fn balance(self: *Relational) !void {
@@ -395,7 +437,9 @@ pub const Relational = struct {
             try self.index(&self.by_object, object, index_value);
             try self.index(&self.by_predicate, predicate, index_value);
             try self.fnds.insert(index_value);
+            if (cardinalityOf(predicate) == .single and valid_to != std.math.maxInt(u64)) self.contradictions += 1;
         }
+        if (self.triples.items.len > self.capacity) try self.evict(self.triples.items.len - self.capacity);
         return self;
     }
 };

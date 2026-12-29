@@ -255,15 +255,20 @@ pub const Trainer = struct {
             _ = self.net.backward(work, meta, input, self.batch.y[i * c.dim ..][0..c.dim]);
         }
         const grad_norm = self.sfd.clipGrads();
-        const lr = optim.lrAt(self.cursor.tokens, tc.lr, tc.lr_min, tc.warmup_tokens, tc.total_tokens);
+        const positions = @as(f32, @floatFromInt(@max(self.batch.count, 1)));
+        const loss = (self.nll_acc + self.mid_acc + self.vol_acc) / positions;
+        if (!std.math.isFinite(loss) or !std.math.isFinite(grad_norm)) {
+            self.emit("nonfinite tokens {d} loss {d} grad {d}\n", .{ self.cursor.tokens, loss, grad_norm });
+            return error.NonFiniteLoss;
+        }
+        const warmup = @min(tc.warmup_tokens, @max(tc.total_tokens / 20, 1));
+        const lr = optim.lrAt(self.cursor.tokens, tc.lr, tc.lr_min, warmup, tc.total_tokens);
         self.sfd.step(lr, tc.weight_decay);
         self.cursor.tokens += self.batch.count;
         self.cursor.steps += 1;
         self.cursor.samples += tc.batch;
         self.cursor.epoch = self.sampler.epoch;
         const elapsed = @as(f64, @floatFromInt(std.time.milliTimestamp() - started)) / 1000.0;
-        const positions = @as(f32, @floatFromInt(@max(self.batch.count, 1)));
-        const loss = (self.nll_acc + self.mid_acc + self.vol_acc) / positions;
         self.loss_ema = if (self.loss_ema == 0) loss else 0.98 * self.loss_ema + 0.02 * loss;
         self.mid_ema = 0.98 * self.mid_ema + 0.02 * (self.mid_acc / positions);
         self.vol_ema = 0.98 * self.vol_ema + 0.02 * (self.vol_acc / positions);
@@ -343,11 +348,17 @@ pub const Trainer = struct {
             self.rc.model.latent,
             self.rc.model.slots,
         });
-        self.emit("dataset tokens {d} target tokens {d} batch {d} window {d}\n", .{
+        if (self.net.paramCount() > 50_000_000) {
+            self.emit("warning {d} parameters on the cpu engine, throughput falls as parameters grow, the cuda engine is required for millions of positions per second\n", .{self.net.paramCount()});
+        }
+        const effective_warmup = @min(tc.warmup_tokens, @max(tc.total_tokens / 20, 1));
+        self.emit("dataset tokens {d} target tokens {d} batch {d} window {d} warmup {d} lr {e:.3}\n", .{
             self.dataset.totalTokens(),
             tc.total_tokens,
             tc.batch,
             self.rc.model.window,
+            effective_warmup,
+            tc.lr,
         });
         var last = std.time.milliTimestamp();
         var interval_positions: u64 = 0;
@@ -360,7 +371,7 @@ pub const Trainer = struct {
                 last = now;
                 const rate = @as(f64, @floatFromInt(interval_positions)) / @max(elapsed, 1e-6);
                 interval_positions = 0;
-                self.emit("step {d} tokens {d} loss {d:.4} nll {d:.4} mid {d:.5} vol {d:.6} grad {d:.3} lr {e:.3} pos/s {d:.0} mem {d} rel {d} ranker {d}\n", .{
+                self.emit("step {d} tokens {d} loss {d:.4} nll {d:.4} mid {d:.5} vol {d:.6} grad {d:.3} lr {e:.3} pos/s {d:.0} mem {d} rel {d} contr {d} ranker {d}\n", .{
                     self.cursor.steps,
                     self.cursor.tokens,
                     self.loss_ema,
@@ -372,6 +383,7 @@ pub const Trainer = struct {
                     rate,
                     self.memory.count,
                     self.store.triples.items.len,
+                    self.store.contradictionCount(),
                     self.memory.ranker.updates,
                 });
             }

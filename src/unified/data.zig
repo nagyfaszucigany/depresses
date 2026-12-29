@@ -562,6 +562,10 @@ pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anyty
         if (documents % 1000 == 0) try printer.print("prepared {d} documents, {d} tokens\n", .{ documents, written });
     }
     try writer.flushAll();
+    if (written == 0) {
+        try printer.print("no tokens produced from {s}: expected jsonl lines with a text field or messages array\n", .{options.corpus});
+        return error.EmptyCorpus;
+    }
     const index_path = try std.fs.path.join(alloc, &.{ options.out_dir, "index.bin" });
     defer alloc.free(index_path);
     try index.save(index_path);

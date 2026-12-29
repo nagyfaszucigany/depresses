@@ -20,5 +20,8 @@ pub fn main() !void {
     if (args.len > 4) options.shard_tokens = try std.fmt.parseInt(u64, args[4], 10);
     if (args.len > 5) options.sample_bytes = try std.fmt.parseInt(usize, args[5], 10);
     _ = cfg;
-    try data.prepare(alloc, options, std.io.getStdOut().writer());
+    data.prepare(alloc, options, std.io.getStdOut().writer()) catch |failure| {
+        if (failure == error.EmptyCorpus) std.process.exit(1);
+        return failure;
+    };
 }

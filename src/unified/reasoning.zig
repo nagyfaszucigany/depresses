@@ -24,9 +24,9 @@ pub const Event = struct {
 
 pub const Propagation = struct {
     alloc: std.mem.Allocator,
-    time_step: f32 = 0.01,
+    time_step: f32 = 0.1,
     speed: f32 = 1.0,
-    steps: u32 = 750,
+    steps: u32 = 64,
     converged: bool = false,
     total_mass: f32 = 0,
     events: std.ArrayListUnmanaged(Event) = .{},
@@ -47,47 +47,41 @@ pub const Propagation = struct {
         var step: u32 = 0;
         var mass: f32 = 0;
         while (step < self.steps) : (step += 1) {
-            const now = @as(f32, @floatFromInt(step)) * self.time_step;
-            var delivered: usize = 0;
-            for (self.events.items) |*event| {
-                if (event.arrival > now) continue;
-                for (nodes) |*node| {
-                    if (node.entity != event.node) continue;
-                    node.amplitude[0] += event.amplitude[0];
-                    node.amplitude[1] += event.amplitude[1];
-                    node.active = true;
-                    break;
+            if (step == 0) {
+                for (self.events.items) |event| {
+                    if (event.node >= nodes.len) continue;
+                    nodes[event.node].amplitude[0] += event.amplitude[0];
+                    nodes[event.node].amplitude[1] += event.amplitude[1];
+                    nodes[event.node].active = true;
                 }
-                event.arrival = std.math.floatMax(f32);
-                delivered += 1;
+                self.events.clearRetainingCapacity();
             }
-            if (delivered > 0) {
-                for (nodes) |node| {
-                    if (!node.active) continue;
-                    for (edges, 0..) |edge, i| {
-                        if (i >= node_links.len) break;
-                        if (node_links[i][0] != node.entity) continue;
-                        const distance = 1.0 / @max(self.speed, 1e-3);
-                        self.events.append(self.alloc, .{
-                            .node = node_links[i][1],
-                            .amplitude = .{ node.amplitude[0] * edge.weight, node.amplitude[1] * edge.weight },
-                            .arrival = now + distance,
-                        }) catch return;
-                    }
-                }
+            var transfer: f32 = 0;
+            for (node_links, 0..) |link, index_value| {
+                if (link[0] >= nodes.len or link[1] >= nodes.len) continue;
+                const weight = if (index_value < edges.len) edges[index_value].weight else 1.0;
+                const source = &nodes[link[0]];
+                const sink = &nodes[link[1]];
+                const delta0 = source.amplitude[0] * weight * self.speed * self.time_step;
+                const delta1 = source.amplitude[1] * weight * self.speed * self.time_step;
+                sink.amplitude[0] += delta0;
+                sink.amplitude[1] += delta1;
+                sink.active = true;
+                source.amplitude[0] -= delta0;
+                source.amplitude[1] -= delta1;
+                transfer += @abs(delta0) + @abs(delta1);
             }
             var current: f32 = 0;
             for (nodes) |node| {
                 if (!node.active) continue;
                 current += node.amplitude[0] * node.amplitude[0] + node.amplitude[1] * node.amplitude[1];
             }
-            if (@abs(current - mass) < 1e-4 and step > 8) {
+            if (transfer < 1e-5 and step > 1) {
                 self.converged = true;
                 self.total_mass = current;
                 return;
             }
             mass = current;
-            if (self.events.items.len > 4096) return;
         }
         self.total_mass = mass;
     }
@@ -131,7 +125,7 @@ pub const Esso = struct {
     }
 
     pub fn optimise(self: *Esso, contradictions: u32, rounds: u32) void {
-        const base = self.energy(contradictions);
+        var base = self.energy(contradictions);
         var round: u32 = 0;
         while (round < rounds) : (round += 1) {
             if (self.edges.items.len == 0) return;
@@ -141,6 +135,7 @@ pub const Esso = struct {
             self.edges.items[index].weight = math.clamp(previous + direction * self.step_size, 0.01, 4.0);
             const candidate = self.energy(contradictions);
             if (candidate < base) {
+                base = candidate;
                 self.accepted += 1;
             } else {
                 self.edges.items[index].weight = previous;
@@ -171,6 +166,8 @@ pub const Orchestrator = struct {
     bank_count: u32,
     contradiction_cache: u32 = 0,
     contradiction_epoch: u64 = 0,
+    node_map: std.AutoHashMapUnmanaged(u32, u32) = .{},
+    related_limit: usize = 64,
 
     pub fn init(alloc: std.mem.Allocator, store: *relational.Relational, latent: u32, banks: u32) !Orchestrator {
         return .{
@@ -190,6 +187,7 @@ pub const Orchestrator = struct {
         self.nodes.deinit(self.alloc);
         self.links.deinit(self.alloc);
         self.relation_index.deinit(self.alloc);
+        self.node_map.deinit(self.alloc);
         self.alloc.free(self.modulation);
     }
 
@@ -199,42 +197,30 @@ pub const Orchestrator = struct {
         self.links.clearRetainingCapacity();
         self.relation_index.clearRetainingCapacity();
         self.propagation.events.clearRetainingCapacity();
+        self.node_map.clearRetainingCapacity();
         var related: std.ArrayListUnmanaged(u32) = .{};
         defer related.deinit(self.alloc);
-        try self.store.related(anchor, &related);
+        try self.store.related(anchor, time, &related, self.related_limit);
         if (related.items.len == 0) {
             return .{ .bank = self.store.relation_bank % self.bank_count, .modulation = self.modulation, .mass = 0, .activated = 0, .converged = false };
         }
         for (related.items) |index_value| {
             const triple = self.store.triples.items[index_value];
-            if (triple.valid_from > time) continue;
-            if (triple.valid_to <= time) continue;
             const subject_id = try self.store.entityId(triple.subject);
             const object_id = try self.store.entityId(triple.object);
-            if (self.nodeSlot(subject_id)) |node| {
-                _ = node;
-            } else {
-                try self.nodes.append(self.alloc, .{ .entity = subject_id, .amplitude = .{ 0, 0 }, .arrival = 0, .active = false });
-            }
-            if (self.nodeSlot(object_id)) |node| {
-                _ = node;
-            } else {
-                try self.nodes.append(self.alloc, .{ .entity = object_id, .amplitude = .{ 0, 0 }, .arrival = 0, .active = false });
-            }
-            try self.links.append(self.alloc, .{ subject_id, object_id });
+            try self.links.append(self.alloc, .{ try self.nodeIndex(subject_id), try self.nodeIndex(object_id) });
             try self.relation_index.append(self.alloc, triple.relation_id);
         }
         if (self.nodes.items.len == 0) {
             return .{ .bank = self.store.relation_bank % self.bank_count, .modulation = self.modulation, .mass = 0, .activated = 0, .converged = false };
         }
+        const previous = self.esso.edges.items.len;
         try self.esso.edges.resize(self.alloc, self.relation_index.items.len);
-        for (self.relation_index.items, 0..) |relation, i| self.esso.edges.items[i] = .{ .relation = relation, .weight = 1.0, .utility = 0.5 };
+        for (self.relation_index.items, previous..) |relation, i| self.esso.edges.items[i] = .{ .relation = relation, .weight = 1.0, .utility = 0.5 };
         const anchor_id = try self.store.entityId(anchor);
-        try self.propagation.inject(anchor_id, 1.0, 0.0);
+        try self.propagation.inject(try self.nodeIndex(anchor_id), 1.0, 0.0);
         self.propagation.run(self.nodes.items, self.esso.edges.items, self.links.items);
-        if (self.contradiction_epoch == 0 or self.contradiction_epoch % 256 == 0) {
-            self.contradiction_cache = self.store.contradictionCount();
-        }
+        self.contradiction_cache = self.store.contradictionCount();
         self.contradiction_epoch += 1;
         self.esso.optimise(self.contradiction_cache, 8);
         var mass: f32 = 0;
@@ -269,11 +255,12 @@ pub const Orchestrator = struct {
         };
     }
 
-    fn nodeSlot(self: *Orchestrator, entity: u32) ?*Node {
-        for (self.nodes.items) |*node| {
-            if (node.entity == entity) return node;
-        }
-        return null;
+    fn nodeIndex(self: *Orchestrator, entity: u32) !u32 {
+        if (self.node_map.get(entity)) |index_value| return index_value;
+        try self.nodes.append(self.alloc, .{ .entity = entity, .amplitude = .{ 0, 0 }, .arrival = 0, .active = false });
+        const index_value: u32 = @intCast(self.nodes.items.len - 1);
+        try self.node_map.put(self.alloc, entity, index_value);
+        return index_value;
     }
 
     pub fn query(self: *Orchestrator, expression: []const u8) f32 {
@@ -333,7 +320,7 @@ pub const Chaos = struct {
                 self.mutex.unlock();
                 return;
             }
-            const task = self.queue.orderedRemove(0);
+            const task = self.queue.swapRemove(0);
             self.mutex.unlock();
             task.run(task.context);
             self.mutex.lock();

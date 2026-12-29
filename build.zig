@@ -386,6 +386,7 @@ pub fn build(b: *std.Build) void {
         rtl_step.dependOn(&rtl_install.step);
     }
 
+    const unified_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseFast else optimize;
     const unified_step = b.step("unified", "Build the unified JAIDE engine binaries");
     const unified_programs = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "jaide-unified-prepare", .path = "src/unified/main_prepare.zig" },
@@ -398,7 +399,7 @@ pub fn build(b: *std.Build) void {
             .name = program.name,
             .root_source_file = b.path(program.path),
             .target = target,
-            .optimize = optimize,
+            .optimize = unified_optimize,
         });
         executable.linkLibC();
         const install = b.addInstallArtifact(executable, .{});
