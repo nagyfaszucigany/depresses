@@ -47,6 +47,10 @@ jobs:
             nvcc -std=c++17 -O3 -arch=sm_100 -lineinfo -Xptxas -v -Isrc/unified/cuda -c src/unified/cuda/engine.cu -o /tmp/engine.o
             echo "=== zig build unified-cuda ==="
             zig build unified-cuda -Dcuda-prefix=/usr/local/cuda
+            echo "=== host emulation build ==="
+            zig build unified-cuda-host
+            echo "=== host parity against the zig reference ==="
+            ./zig-out/bin/jaide-unified-verify cuda ./zig-out/bin/jaide-unified-host /tmp/hostcase
             echo "=== binary ==="
             ls -l zig-out/bin/jaide-unified-cuda
             ldd zig-out/bin/jaide-unified-cuda

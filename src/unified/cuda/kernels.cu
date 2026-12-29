@@ -256,10 +256,15 @@ __global__ void k_assemble(const uint32_t *token, const uint32_t *role, const ui
     }
     const float scale = rsqrtf(red[0] / (float)d + 1e-6f);
     for (int i = tid; i < d; i += threads) x0[(size_t)p * d + i] = hbuf[(size_t)p * d + i] * scale;
-    if (tid == 0) {
-        inv[p] = scale;
-        if (mem_value != nullptr) {
-            for (int l = 0; l < m; ++l) memdense[(size_t)p * m + l] = mem_value[(size_t)p * mem_stride + l];
+    if (tid == 0) inv[p] = scale;
+    for (int l = tid; l < m; l += threads) memdense[(size_t)p * m + l] = 0.0f;
+    __syncthreads();
+    if (mem_value != nullptr) {
+        for (uint32_t k = (uint32_t)tid; k < mem_stride; k += (uint32_t)threads) {
+            const float mv = mem_value[(size_t)p * mem_stride + k];
+            if (mv == 0.0f) continue;
+            const uint32_t slot = mem_index[(size_t)p * mem_stride + k];
+            if (slot < (uint32_t)m) atomicAdd(&memdense[(size_t)p * m + slot], mv);
         }
     }
 }
@@ -297,7 +302,7 @@ __global__ void k_stack_forward(const uint32_t *bank, const uint32_t *perm, cons
             scr[h + i] = bi;
             local += q;
         }
-        ld[tid] = local;
+        ld[tid] += local;
         __syncthreads();
         for (int i = tid; i < h; i += threads) {
             const Knot kn = knot_eval(ttab + base + (size_t)i * k, k, scr[src_t[(size_t)layer * h + i]], g_t_lo, g_t_hi);
@@ -306,7 +311,7 @@ __global__ void k_stack_forward(const uint32_t *bank, const uint32_t *perm, cons
         __syncthreads();
         for (int idx = tid; idx < d; idx += threads) {
             const uint32_t src = perm[(size_t)layer * d + idx];
-            nxt[idx] = src < (uint32_t)h ? scr[src] : scr[src - h];
+            nxt[idx] = scr[src];
         }
         hadamard_block(nxt, d, tid, threads);
         for (int i = tid; i < d; i += threads) cur[i] = nxt[i];
@@ -1327,10 +1332,7 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     float host_sumsq = 0.0f;
     if (!check_cuda(cudaMemcpy(&host_sumsq, grad_sumsq, sizeof(float), cudaMemcpyDeviceToHost), "grad sumsq read")) return 1;
     float count = 0.0f;
-    for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) {
-        if (i == JAIDE_PARAM_WLAT) continue;
-        count += (float)e->span_len[i];
-    }
+    for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) count += (float)e->span_len[i];
     const float norm = sqrtf(host_sumsq);
     const float rms = count > 0.0f ? norm / sqrtf(count) : 0.0f;
     if (rms > e->opt_clip && rms > 0.0f) {
@@ -1362,7 +1364,7 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
         float host_sums[2] = {0.0f, 0.0f};
         if (!check_cuda(cudaMemcpy(host_sums, sums, sizeof(host_sums), cudaMemcpyDeviceToHost), "stats read")) return 1;
         stats->nll = P > 0 ? host_sums[0] / (float)P : 0.0f;
-        stats->grad_norm = norm;
+        stats->grad_norm = rms;
         stats->logdet = 0.0f;
         stats->positions = P;
     }

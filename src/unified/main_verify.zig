@@ -62,6 +62,7 @@ fn cudaCase(alloc: std.mem.Allocator, binary: []const u8, directory: []const u8,
     }
     const built = try case_mod.buildCase(alloc, &net, c, meta, mem_index, mem_value, mem_count, @floatCast(lr), @floatCast(weight_decay), seed, logits);
     defer built.deinit(alloc);
+    try std.fs.cwd().makePath(directory);
     const case_path = try std.fmt.allocPrint(alloc, "{s}/case.bin", .{directory});
     defer alloc.free(case_path);
     const gpu_path = try std.fmt.allocPrint(alloc, "{s}/case.gpu.bin", .{directory});

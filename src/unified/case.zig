@@ -337,8 +337,7 @@ pub const Reference = struct {
     }
 };
 
-pub fn reference(alloc: std.mem.Allocator, net: *net_mod.Net, c: cfg.ModelConfig, meta: []const CudaMeta, mem_index_unused: []const u32, mem_value: []const f32, mem_count: u32, logits: u32, tc: cfg.TrainConfig, lr: f32, weight_decay: f32) !Reference {
-    _ = mem_index_unused;
+pub fn reference(alloc: std.mem.Allocator, net: *net_mod.Net, c: cfg.ModelConfig, meta: []const CudaMeta, mem_index: []const u32, mem_value: []const f32, mem_count: u32, logits: u32, tc: cfg.TrainConfig, lr: f32, weight_decay: f32) !Reference {
     var work = try net_mod.Work.init(alloc, c);
     defer work.deinit();
     const count: usize = meta.len;
@@ -348,9 +347,21 @@ pub fn reference(alloc: std.mem.Allocator, net: *net_mod.Net, c: cfg.ModelConfig
     errdefer alloc.free(nll_out);
     const stored = try alloc.alloc(f32, count * c.dim);
     defer alloc.free(stored);
+    const dense = try alloc.alloc(f32, @max(c.latent, mem_count));
+    defer alloc.free(dense);
+    const scatter = struct {
+        fn build(store: []f32, index: []const u32, value: []const f32, stride: usize, position: usize) []f32 {
+            @memset(store, 0);
+            for (0..stride) |slot| {
+                const target = index[position * stride + slot];
+                if (target < store.len) store[target] += value[position * stride + slot];
+            }
+            return store;
+        }
+    }.build;
     const used_logits: u32 = @min(logits, c.vocab);
     for (0..count) |p| {
-        const mem_slice = mem_value[p * mem_count ..][0..mem_count];
+        const mem_slice = scatter(dense, mem_index, mem_value, mem_count, p)[0..c.latent];
         const input = net_mod.Input{
             .token = meta[p].token,
             .role = @truncate(meta[p].role),
@@ -366,7 +377,7 @@ pub fn reference(alloc: std.mem.Allocator, net: *net_mod.Net, c: cfg.ModelConfig
     }
     net.zeroGrads();
     for (0..count) |p| {
-        const mem_slice = mem_value[p * mem_count ..][0..mem_count];
+        const mem_slice = scatter(dense, mem_index, mem_value, mem_count, p)[0..c.latent];
         const input = net_mod.Input{
             .token = meta[p].token,
             .role = @truncate(meta[p].role),

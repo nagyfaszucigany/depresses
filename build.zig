@@ -426,6 +426,15 @@ pub fn build(b: *std.Build) void {
         unified_cuda_step.dependOn(unified_step);
     }
 
+    const host_cuda_step = b.step("unified-cuda-host", "Build the CUDA kernels as a CPU emulation binary for parity runs without a GPU");
+    {
+        const generate = b.addSystemCommand(&.{ "python3", "scripts/host_build.py", "." });
+        const host_binary = generate.addOutputFileArg("jaide-unified-host");
+        const install = b.addInstallFileWithDir(host_binary, .bin, "jaide-unified-host");
+        host_cuda_step.dependOn(&install.step);
+        host_cuda_step.dependOn(unified_step);
+    }
+
     const bench_deps = b.createModule(.{
         .root_source_file = b.path("src/_bench_deps.zig"),
         .target = target,
