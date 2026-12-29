@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'src/unified/cuda/**'
       - 'src/unified/**'
       - 'build.zig'
       - '.github/workflows/cuda-build.yml'
@@ -17,8 +16,8 @@ jobs:
     steps:
       - name: show toolkit
         run: |
+          set -x
           nvcc --version
-          echo "---"
           ls /usr/local/cuda/bin | head -20
 
       - uses: actions/checkout@v4
@@ -34,27 +33,43 @@ jobs:
 
       - name: cpu verify suite
         run: |
-          zig build unified
-          ./zig-out/bin/jaide-unified-verify
+          set -o pipefail
+          zig build unified 2>&1 | tee ci.log
+          ./zig-out/bin/jaide-unified-verify 2>&1 | tee -a ci.log
 
       - name: nvcc resource report
         run: |
+          set -o pipefail
+          echo "=== kernels.cu ===" >> ci.log
           nvcc -std=c++17 -O3 -arch=sm_100 -lineinfo -Xptxas -v \
-            -Isrc/unified/cuda -c src/unified/cuda/kernels.cu -o /tmp/kernels.o 2>&1 | tee /tmp/kernels.log
-          grep -E "Function properties|Used|spill|registers" /tmp/kernels.log | head -60
+            -Isrc/unified/cuda -c src/unified/cuda/kernels.cu -o /tmp/kernels.o >> ci.log 2>&1
+          echo "=== engine.cu ===" >> ci.log
+          nvcc -std=c++17 -O3 -arch=sm_100 -lineinfo -Xptxas -v \
+            -Isrc/unified/cuda -c src/unified/cuda/engine.cu -o /tmp/engine.o >> ci.log 2>&1
 
       - name: build unified cuda binary
-        run: zig build unified-cuda -Dcuda-prefix=/usr/local/cuda
-
-      - name: inspect binary
         run: |
-          ls -l zig-out/bin/jaide-unified-cuda
-          ldd zig-out/bin/jaide-unified-cuda
-          cuobjdump --list-elf zig-out/bin/jaide-unified-cuda | head -10
-          ./zig-out/bin/jaide-unified-cuda 2>&1 | head -3 || true
+          set -o pipefail
+          echo "=== zig build unified-cuda ===" >> ci.log
+          zig build unified-cuda -Dcuda-prefix=/usr/local/cuda --summary all >> ci.log 2>&1
+          echo "=== ldd ===" >> ci.log
+          ldd zig-out/bin/jaide-unified-cuda >> ci.log 2>&1
+          cuobjdump --list-elf zig-out/bin/jaide-unified-cuda >> ci.log 2>&1
+          echo "=== run without gpu ===" >> ci.log
+          ./zig-out/bin/jaide-unified-cuda bench 256 1 >> ci.log 2>&1 || true
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: jaide-unified-cuda
-          path: zig-out/bin/jaide-unified-cuda
-          if-no-files-found: error
+      - name: publish log
+        if: always()
+        run: |
+          {
+            echo "run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "head $GITHUB_SHA"
+            echo "conclusion ${{ job.status }}"
+          } >> ci.log
+          rm -rf /tmp/pub && mkdir -p /tmp/pub && cp ci.log /tmp/pub/cuda-build.log
+          cd /tmp/pub
+          git init -q
+          git checkout -q -b ci-logs
+          git add cuda-build.log
+          git -c user.email=ci@local -c user.name=ci commit -qm "cuda build log $GITHUB_RUN_ID"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-logs
