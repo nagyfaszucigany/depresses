@@ -1369,4 +1369,12 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     return 0;
 }
 
-} 
+const char *jaide_cuda_last_error(void) {
+    static thread_local char buffer[256];
+    cudaError_t err = cudaGetLastError();
+    const char *message = cudaGetErrorString(err);
+    std::snprintf(buffer, sizeof(buffer), "%s", message);
+    return buffer;
+}
+
+}
