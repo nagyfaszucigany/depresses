@@ -412,8 +412,8 @@ pub fn build(b: *std.Build) void {
     {
         const nvcc = b.pathJoin(&.{ cuda_prefix, "bin", "nvcc" });
         const compile = b.addSystemCommand(&.{
-            nvcc,              "-std=c++17", "-O3", "-arch=sm_100", "-lineinfo",
-            "--use_fast_math", "-o",
+            nvcc,      "-std=c++17", "-O3", "-arch=sm_100", "-lineinfo",
+            "-Xptxas", "-v",         "-o",
         });
         const output = compile.addOutputFileArg("jaide-unified-cuda");
         compile.addArg("-I");
