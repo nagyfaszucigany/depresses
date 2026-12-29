@@ -399,7 +399,7 @@ __global__ void k_head_lse(const float *zvec, const float *codebook, const float
     }
 }
 
-__global__ void k_head_grad(const float *zvec, const float *codebook, const float *lse,
+__global__ void k_head_grad(const float *zvec, const float *codebook, const float *cbias, const float *lse,
                             const uint32_t *target, const float *weight, uint32_t positions,
                             float *gmat, float *dzvec) {
     const int vocab = g_vocab;
@@ -440,7 +440,7 @@ __global__ void k_head_grad(const float *zvec, const float *codebook, const floa
             const float *crow = cb + lane * m;
             float distance = 0.0f;
             for (int j = 0; j < m; ++j) distance += fabsf(zrow[j] - crow[j]);
-            float g = __expf(-distance - lse[p]);
+            float g = __expf(-distance + cbias[code] - lse[p]);
             if (code == (int)target[p]) g -= 1.0f;
             g *= weight[p];
             gs[slot * chunk + lane] = g;
@@ -672,6 +672,14 @@ __global__ void k_input_backward(const uint32_t *token, const uint32_t *role, co
         atomicAdd(&edist_g[(size_t)dst * d + i], g);
         atomicAdd(&erole_g[(size_t)rl * d + i], g);
     }
+}
+
+__global__ void k_count_nonfinite(const float *v, size_t n, float *out) {
+    float bad = 0.0f;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)blockDim.x * gridDim.x) {
+        if (!isfinite(v[i])) bad += 1.0f;
+    }
+    atomicAdd(out, bad);
 }
 
 __global__ void k_sumsq(const float *v, size_t n, float *out) {
@@ -999,13 +1007,14 @@ int jaide_cuda_create(const jaide_config *config, uint64_t seed, int precision, 
     if (!alloc_f32(&e->opt_scratch, max_len, "opt_scratch")) return 1;
     if (!engine_alloc(e, positions > 0 ? positions : 1)) return 1;
     e->capacity = positions > 0 ? positions : 1;
+    const int threads = 256;
     const size_t stack_shared = (size_t)(3 * c.dim + threads) * sizeof(float);
     const size_t layer_shared = (size_t)(3 * c.dim + 3 * (c.dim / 2)) * sizeof(float);
-    if (cudaFuncSetAttribute(k_stack_forward, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)stack_shared) != cudaSuccess) {
+    if (cudaFuncSetAttribute((const void *)k_stack_forward, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)stack_shared) != cudaSuccess) {
         fail("shared attribute stack_forward %zu", stack_shared);
         return 1;
     }
-    if (cudaFuncSetAttribute(k_layer_backward, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)layer_shared) != cudaSuccess) {
+    if (cudaFuncSetAttribute((const void *)k_layer_backward, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)layer_shared) != cudaSuccess) {
         fail("shared attribute layer_backward %zu", layer_shared);
         return 1;
     }
@@ -1026,6 +1035,23 @@ void jaide_cuda_destroy(void *engine) {
     if (e->opt_scratch != nullptr) cudaFree(e->opt_scratch);
     cublasDestroy(e->blas);
     delete e;
+}
+
+int jaide_cuda_check_finite(void *engine, float *bad) {
+    Engine *e = engine_from(engine);
+    if (e == nullptr || bad == nullptr) {
+        fail("check_finite: bad argument");
+        return 1;
+    }
+    if (!check_cuda(cudaMemset(e->host_nll, 0, sizeof(float)), "finite clear")) return 1;
+    for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) {
+        if (e->span_len[i] == 0) continue;
+        k_count_nonfinite<<<64, 256>>>(e->param[i], e->span_len[i], e->host_nll);
+        if (e->grad[i] != nullptr) k_count_nonfinite<<<64, 256>>>(e->grad[i], e->span_len[i], e->host_nll);
+    }
+    if (!check_cuda(cudaGetLastError(), "k_count_nonfinite")) return 1;
+    if (!check_cuda(cudaMemcpy(bad, e->host_nll, sizeof(float), cudaMemcpyDeviceToHost), "finite read")) return 1;
+    return 0;
 }
 
 int jaide_cuda_sync(void) {
@@ -1253,7 +1279,8 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
                                                   e->param[JAIDE_PARAM_CODEBOOK_BIAS], e->d_target, P, e->lse, e->nll);
     if (!check_cuda(cudaGetLastError(), "k_head_lse")) return 1;
     const size_t grad_shared = (size_t)(8 * m + 32 * m + 8 * 32) * sizeof(float);
-    k_head_grad<<<(P + 7) / 8, 256, grad_shared>>>(e->zvec, e->param[JAIDE_PARAM_CODEBOOK], e->lse, e->d_target,
+    k_head_grad<<<(P + 7) / 8, 256, grad_shared>>>(e->zvec, e->param[JAIDE_PARAM_CODEBOOK],
+                                                   e->param[JAIDE_PARAM_CODEBOOK_BIAS], e->lse, e->d_target,
                                                    e->d_weight, P, e->gmat, e->dzvec);
     if (!check_cuda(cudaGetLastError(), "k_head_grad")) return 1;
     const int dim3_vocab = (v + 63) / 64;
@@ -1341,3 +1368,5 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     }
     return 0;
 }
+
+} 

@@ -28,9 +28,9 @@ def build():
     target = data / name
     data.mkdir(parents=True, exist_ok=True)
     if target.exists():
-        print(name, flush=True)
+        print("cached " + name, flush=True)
         return name
-    subprocess.run(
+    result = subprocess.run(
         [
             "nvcc",
             "-std=c++17",
@@ -45,24 +45,41 @@ def build():
             "-o",
             "/root/jaide-unified-cuda",
         ],
-        check=True,
+        capture_output=True,
+        text=True,
     )
+    print(result.stdout, flush=True)
+    print(result.stderr, flush=True)
+    if result.returncode != 0:
+        raise RuntimeError("nvcc failed")
     shutil.copy2("/root/jaide-unified-cuda", target)
     volume.commit()
-    print(name, flush=True)
+    print("built " + name, flush=True)
     return name
 
 
 @app.function(image=image, gpu="B200:1", cpu=8, memory=65536, volumes=mounts, timeout=7200)
 def bench(name: str, positions: int, steps: int):
+    volume.reload()
     binary = data / name
     binary.chmod(0o755)
-    subprocess.run([str(binary), "bench", str(positions), str(steps)], check=True)
-    torch_free_report = f"positions={positions} steps={steps}"
-    print(torch_free_report, flush=True)
+    smi = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True
+    )
+    print(smi.strip(), flush=True)
+    result = subprocess.run(
+        [str(binary), "bench", str(positions), str(steps)], capture_output=True, text=True
+    )
+    print(result.stdout, flush=True)
+    print(result.stderr, flush=True)
+    if result.returncode != 0:
+        raise RuntimeError("bench failed with code " + str(result.returncode))
+    return result.stdout
 
 
 @app.local_entrypoint()
 def main(positions: int = 2048, steps: int = 20):
     name = build.remote()
-    bench.remote(name, positions, steps)
+    for batch in (positions, positions * 4):
+        print("=== positions " + str(batch) + " ===", flush=True)
+        bench.remote(name, batch, steps)

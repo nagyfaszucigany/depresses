@@ -164,6 +164,7 @@ int run_bench(uint32_t positions, uint32_t steps) {
         return 1;
     }
     cudaDeviceSynchronize();
+    const float nll_before = stats.nll;
     cudaEvent_t start;
     cudaEvent_t stop;
     cudaEventCreate(&start);
@@ -187,7 +188,15 @@ int run_bench(uint32_t positions, uint32_t steps) {
     std::printf("positions %u steps %u params %llu\n", positions, steps, (unsigned long long)params);
     std::printf("step time %.3f ms tokens per second %.0f achieved TFLOP %.1f\n", seconds * 1000.0 / (double)steps,
                 rate, achieved / 1e12);
-    std::printf("nll %.4f grad_norm %.4f\n", stats.nll, stats.grad_norm);
+    const float nll_after = stats.nll;
+    float bad = 0.0f;
+    if (jaide_cuda_check_finite(engine, &bad) != 0) {
+        std::printf("finite check failed: %s\n", jaide_cuda_last_error());
+        return 1;
+    }
+    std::printf("nll %.4f grad_norm %.4f nonfinite %g\n", stats.nll, stats.grad_norm, bad);
+    std::printf("learning %s nll_before %.4f nll_after %.4f\n", nll_after < nll_before ? "down" : "flat", nll_before,
+                nll_after);
     jaide_cuda_destroy(engine);
     return 0;
 }

@@ -75,6 +75,7 @@ int jaide_cuda_set_index(void *engine, const uint32_t *perm, const uint32_t *per
 int jaide_cuda_set_batch(void *engine, const jaide_meta *meta, const uint32_t *mem_index, const float *mem_value, uint32_t mem_stride, uint32_t positions);
 int jaide_cuda_forward(void *engine, float *logits_out, uint32_t logit_stride, uint32_t logit_count, float *latent_out, uint32_t latent_stride);
 int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats *stats);
+int jaide_cuda_check_finite(void *engine, float *bad);
 int jaide_cuda_sync(void);
 
 const char *jaide_cuda_last_error(void);
