@@ -36,7 +36,6 @@ def build():
             "-std=c++17",
             "-O3",
             "-arch=sm_100",
-            "--use_fast_math",
             "-Xptxas=-v",
             "-I",
             "/code",
