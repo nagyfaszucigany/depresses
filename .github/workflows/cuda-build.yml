@@ -1,0 +1,84 @@
+name: cuda-build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/unified/**'
+      - 'build.zig'
+      - '.github/workflows/cuda-build.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  nvcc:
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install zig
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq curl xz-utils ca-certificates git python3
+          curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o /tmp/zig.tar.xz
+          tar -C /usr/local -xf /tmp/zig.tar.xz
+          ln -sf /usr/local/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
+          which zig || true
+
+      - name: build with nvcc
+        run: |
+          {
+            set +e -x
+            echo "=== nvcc ==="
+            nvcc --version
+            echo "=== zig ==="
+            which zig && zig version
+            echo "=== zig build unified ==="
+            zig build unified
+            echo "=== verify ==="
+            ./zig-out/bin/jaide-unified-verify
+            echo "=== nvcc kernels.cu ==="
+            nvcc -std=c++17 -O3 -arch=sm_100 -lineinfo -Xptxas -v -Isrc/unified/cuda -c src/unified/cuda/kernels.cu -o /tmp/kernels.o
+            echo "=== nvcc engine.cu ==="
+            nvcc -std=c++17 -O3 -arch=sm_100 -lineinfo -Xptxas -v -Isrc/unified/cuda -c src/unified/cuda/engine.cu -o /tmp/engine.o
+            echo "=== zig build unified-cuda ==="
+            zig build unified-cuda -Dcuda-prefix=/usr/local/cuda
+            echo "=== host emulation build ==="
+            zig build unified-cuda-host
+            echo "=== host parity against the zig reference ==="
+            ./zig-out/bin/jaide-unified-verify cuda ./zig-out/bin/jaide-unified-host /tmp/hostcase
+            echo "=== binary ==="
+            ls -l zig-out/bin/jaide-unified-cuda
+            ldd zig-out/bin/jaide-unified-cuda
+            echo "=== smoke: bench with no gpu ==="
+            ./zig-out/bin/jaide-unified-cuda bench 64 1
+          } 2>&1 | tee /tmp/ci.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jaide-unified-cuda-sm100
+          path: zig-out/bin/jaide-unified-cuda
+          if-no-files-found: error
+
+      - name: publish log
+        if: always()
+        run: |
+          wc -c /tmp/ci.log || true
+          python3 - <<'PY' > /tmp/body.json || true
+          import json, os
+          text = open('/tmp/ci.log', errors='replace').read()
+          if len(text) > 60000:
+              text = text[:30000] + "\n...[trimmed]...\n" + text[-30000:]
+          body = "cuda build log for `%s`\n\n```\n%s\n```" % (os.environ['GITHUB_SHA'][:12], text)
+          print(json.dumps({"body": body}))
+          PY
+          curl -sf -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/issues/1/comments" \
+            --data @/tmp/body.json
+          echo "posted rc=$?"

@@ -386,6 +386,55 @@ pub fn build(b: *std.Build) void {
         rtl_step.dependOn(&rtl_install.step);
     }
 
+    const unified_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseFast else optimize;
+    const unified_step = b.step("unified", "Build the unified JAIDE engine binaries");
+    const unified_programs = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "jaide-unified-prepare", .path = "src/unified/main_prepare.zig" },
+        .{ .name = "jaide-unified-train", .path = "src/unified/main_train.zig" },
+        .{ .name = "jaide-unified-generate", .path = "src/unified/main_generate.zig" },
+        .{ .name = "jaide-unified-eval", .path = "src/unified/main_eval.zig" },
+        .{ .name = "jaide-unified-verify", .path = "src/unified/main_verify.zig" },
+    };
+    for (unified_programs) |program| {
+        const executable = b.addExecutable(.{
+            .name = program.name,
+            .root_source_file = b.path(program.path),
+            .target = target,
+            .optimize = unified_optimize,
+        });
+        executable.linkLibC();
+        const install = b.addInstallArtifact(executable, .{});
+        unified_step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+    }
+
+    const unified_cuda_step = b.step("unified-cuda", "Build the unified CUDA engine binary with nvcc");
+    {
+        const nvcc = b.pathJoin(&.{ cuda_prefix, "bin", "nvcc" });
+        const compile = b.addSystemCommand(&.{
+            nvcc,      "-std=c++17", "-O3", "-arch=sm_100", "-lineinfo",
+            "-Xptxas", "-v",         "-o",
+        });
+        const output = compile.addOutputFileArg("jaide-unified-cuda");
+        compile.addArg("-I");
+        compile.addDirectoryArg(b.path("src/unified/cuda"));
+        compile.addFileArg(b.path("src/unified/cuda/kernels.cu"));
+        compile.addFileArg(b.path("src/unified/cuda/engine.cu"));
+        compile.addArg("-lcublas");
+        const install = b.addInstallFileWithDir(output, .bin, "jaide-unified-cuda");
+        unified_cuda_step.dependOn(&install.step);
+        unified_cuda_step.dependOn(unified_step);
+    }
+
+    const host_cuda_step = b.step("unified-cuda-host", "Build the CUDA kernels as a CPU emulation binary for parity runs without a GPU");
+    {
+        const generate = b.addSystemCommand(&.{ "python3", "scripts/host_build.py", "." });
+        const host_binary = generate.addOutputFileArg("jaide-unified-host");
+        const install = b.addInstallFileWithDir(host_binary, .bin, "jaide-unified-host");
+        host_cuda_step.dependOn(&install.step);
+        host_cuda_step.dependOn(unified_step);
+    }
+
     const bench_deps = b.createModule(.{
         .root_source_file = b.path("src/_bench_deps.zig"),
         .target = target,
