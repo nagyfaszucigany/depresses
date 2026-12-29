@@ -50,6 +50,8 @@ jobs:
             echo "=== binary ==="
             ls -l zig-out/bin/jaide-unified-cuda
             ldd zig-out/bin/jaide-unified-cuda
+            echo "=== smoke: bench with no gpu ==="
+            ./zig-out/bin/jaide-unified-cuda bench 64 1
           } 2>&1 | tee /tmp/ci.log
 
       - name: publish log
