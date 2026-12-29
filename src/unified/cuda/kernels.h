@@ -77,6 +77,18 @@ int jaide_cuda_forward(void *engine, float *logits_out, uint32_t logit_stride, u
 int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats *stats);
 int jaide_cuda_check_finite(void *engine, float *bad);
 int jaide_cuda_sync(void);
+int jaide_cuda_phase_times(void *engine, float *out, uint32_t count);
+
+enum {
+    JAIDE_PHASE_ASSEMBLE = 0,
+    JAIDE_PHASE_STACK = 1,
+    JAIDE_PHASE_GEMM = 2,
+    JAIDE_PHASE_HEAD = 3,
+    JAIDE_PHASE_BACKWARD = 4,
+    JAIDE_PHASE_REDUCE = 5,
+    JAIDE_PHASE_SFD = 6,
+    JAIDE_PHASE_COUNT = 7
+};
 
 const char *jaide_cuda_last_error(void);
 

@@ -188,6 +188,24 @@ int run_bench(uint32_t positions, uint32_t steps) {
     std::printf("positions %u steps %u params %llu\n", positions, steps, (unsigned long long)params);
     std::printf("step time %.3f ms tokens per second %.0f achieved TFLOP %.1f\n", seconds * 1000.0 / (double)steps,
                 rate, achieved / 1e12);
+    float phases[JAIDE_PHASE_COUNT];
+    for (int i = 0; i < JAIDE_PHASE_COUNT; ++i) phases[i] = 0.0f;
+    if (jaide_cuda_phase_times(engine, phases, JAIDE_PHASE_COUNT) == 0) {
+        const double step_ms = seconds * 1000.0 / (double)steps;
+        std::printf("phase ms per step assemble %.2f stack %.2f gemm %.2f head %.2f backward %.2f reduce %.2f sfd %.2f\n",
+                    phases[JAIDE_PHASE_ASSEMBLE] / (double)steps, phases[JAIDE_PHASE_STACK] / (double)steps,
+                    phases[JAIDE_PHASE_GEMM] / (double)steps, phases[JAIDE_PHASE_HEAD] / (double)steps,
+                    phases[JAIDE_PHASE_BACKWARD] / (double)steps, phases[JAIDE_PHASE_REDUCE] / (double)steps,
+                    phases[JAIDE_PHASE_SFD] / (double)steps);
+        std::printf("phase share assemble %.1f%% stack %.1f%% gemm %.1f%% head %.1f%% backward %.1f%% reduce %.1f%% sfd %.1f%%\n",
+                    100.0 * phases[JAIDE_PHASE_ASSEMBLE] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_STACK] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_GEMM] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_HEAD] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_BACKWARD] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_REDUCE] / (double)steps / step_ms,
+                    100.0 * phases[JAIDE_PHASE_SFD] / (double)steps / step_ms);
+    }
     const float nll_after = stats.nll;
     float bad = 0.0f;
     if (jaide_cuda_check_finite(engine, &bad) != 0) {

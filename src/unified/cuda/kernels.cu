@@ -179,7 +179,29 @@ struct Engine {
     float opt_clip;
     float host_grad_norm;
     float host_logdet;
+    cudaEvent_t phase_start[JAIDE_PHASE_COUNT];
+    cudaEvent_t phase_end[JAIDE_PHASE_COUNT];
+    float phase_ms[JAIDE_PHASE_COUNT];
+    int phase_live[JAIDE_PHASE_COUNT];
 };
+
+void phase_begin(Engine *e, int id) {
+    if (e->phase_start[id] != nullptr) cudaEventRecord(e->phase_start[id]);
+    e->phase_live[id] = 1;
+}
+
+void phase_end(Engine *e, int id) {
+    if (e->phase_end[id] != nullptr) cudaEventRecord(e->phase_end[id]);
+}
+
+void phase_flush(Engine *e) {
+    for (int i = 0; i < JAIDE_PHASE_COUNT; ++i) {
+        if (!e->phase_live[i]) continue;
+        if (e->phase_start[i] == nullptr || e->phase_end[i] == nullptr) continue;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, e->phase_start[i], e->phase_end[i]) == cudaSuccess) e->phase_ms[i] += ms;
+    }
+}
 
 __device__ int g_vocab;
 __device__ int g_dim;
@@ -999,6 +1021,14 @@ int jaide_cuda_create(const jaide_config *config, uint64_t seed, int precision, 
         }
     }
     e->opt_steps = 0;
+    for (int phase = 0; phase < JAIDE_PHASE_COUNT; ++phase) {
+        e->phase_ms[phase] = 0.0f;
+        e->phase_live[phase] = 0;
+        e->phase_start[phase] = nullptr;
+        e->phase_end[phase] = nullptr;
+        if (cudaEventCreate(&e->phase_start[phase]) != cudaSuccess) e->phase_start[phase] = nullptr;
+        if (cudaEventCreate(&e->phase_end[phase]) != cudaSuccess) e->phase_end[phase] = nullptr;
+    }
     e->opt_decay = 0.98f;
     e->opt_mom = 0.9f;
     e->opt_damp = 1e-4f;
@@ -1211,6 +1241,7 @@ static bool run_forward_pass(Engine *e) {
     const int d = (int)c.dim;
     const int m = (int)c.latent;
     const uint32_t P = e->positions;
+    phase_begin(e, JAIDE_PHASE_ASSEMBLE);
     if (e->mem_stride > 0) {
         k_assemble<<<P, 256, 256 * sizeof(float)>>>(e->d_token, e->d_role, e->d_dist, e->d_memidx, e->d_memval,
                                                    e->mem_stride, e->param[JAIDE_PARAM_EMB], e->param[JAIDE_PARAM_EDIST],
@@ -1223,12 +1254,17 @@ static bool run_forward_pass(Engine *e) {
                                                    e->x0, e->inv, e->memdense);
     }
     if (!check_cuda(cudaGetLastError(), "k_assemble")) return false;
+    phase_end(e, JAIDE_PHASE_ASSEMBLE);
+    phase_begin(e, JAIDE_PHASE_STACK);
     const size_t stack_shared = (size_t)(3 * d + 256) * sizeof(float);
     k_stack_forward<<<P, 256, stack_shared>>>(e->d_bank, e->d_perm, e->d_src_s, e->d_src_t, e->param[JAIDE_PARAM_STAB],
                                               e->param[JAIDE_PARAM_TTAB], e->x0, e->xstack, e->yfinal, e->logdet);
     if (!check_cuda(cudaGetLastError(), "k_stack_forward")) return false;
+    phase_end(e, JAIDE_PHASE_STACK);
+    phase_begin(e, JAIDE_PHASE_GEMM);
     if (!gemm_ab(e->blas, (int)P, m, d, e->yfinal, e->param[JAIDE_PARAM_WOUT], e->zvec, 1.0f, 0.0f)) return false;
     if (!gemm_ab(e->blas, (int)P, m, d, e->yfinal, e->param[JAIDE_PARAM_WLAT], e->lat, 1.0f, 0.0f)) return false;
+    phase_end(e, JAIDE_PHASE_GEMM);
     return true;
 }
 
@@ -1242,6 +1278,7 @@ int jaide_cuda_forward(void *engine, float *logits_out, uint32_t logit_stride, u
     if (!run_forward_pass(e)) return 1;
     const int m = (int)e->cfg.latent;
     const uint32_t P = e->positions;
+    phase_begin(e, JAIDE_PHASE_HEAD);
     k_head_lse<<<(P + 7) / 8, 256, (size_t)(8 * m + 32 * m + 16 * 32) * sizeof(float)>>>(
         e->zvec, e->param[JAIDE_PARAM_CODEBOOK], e->param[JAIDE_PARAM_CODEBOOK_BIAS], e->d_target, P, e->lse, e->nll);
     if (!check_cuda(cudaGetLastError(), "k_head_lse")) return 1;
@@ -1251,6 +1288,7 @@ int jaide_cuda_forward(void *engine, float *logits_out, uint32_t logit_stride, u
                                     logits_out, logit_stride);
         if (!check_cuda(cudaGetLastError(), "k_logits_sample")) return 1;
     }
+    phase_end(e, JAIDE_PHASE_HEAD);
     if (latent_out != nullptr) {
         const uint32_t stride = latent_stride == 0 ? (uint32_t)m : latent_stride;
         for (uint32_t p = 0; p < P; ++p) {
@@ -1263,6 +1301,7 @@ int jaide_cuda_forward(void *engine, float *logits_out, uint32_t logit_stride, u
 }
 
 int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats *stats) {
+    phase_flush(engine_from(engine));
     Engine *e = engine_from(engine);
     if (e == nullptr) {
         fail("step: bad argument");
@@ -1274,11 +1313,15 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     const int m = (int)c.latent;
     const int v = (int)c.vocab;
     const int h = d / 2;
+    phase_begin(e, JAIDE_PHASE_REDUCE);
     for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) {
         if (e->span_len[i] == 0) continue;
         k_zero<<<64, 256>>>(e->grad[i], e->span_len[i]);
     }
+    phase_end(e, JAIDE_PHASE_REDUCE);
     if (!run_forward_pass(e)) return 1;
+    phase_begin(e, JAIDE_PHASE_BACKWARD);
+    phase_begin(e, JAIDE_PHASE_HEAD);
     const size_t head_shared = (size_t)(8 * m + 32 * m + 16 * 32) * sizeof(float);
     k_head_lse<<<(P + 7) / 8, 256, head_shared>>>(e->zvec, e->param[JAIDE_PARAM_CODEBOOK],
                                                   e->param[JAIDE_PARAM_CODEBOOK_BIAS], e->d_target, P, e->lse, e->nll);
@@ -1299,6 +1342,7 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     k_head_bias_grad<<<(v + 255) / 256, 256>>>(e->gmat, P, e->grad[JAIDE_PARAM_CODEBOOK_BIAS]);
     if (!check_cuda(cudaGetLastError(), "k_head_bias_grad")) return 1;
     if (!gemm_abt(e->blas, (int)P, d, m, e->dzvec, e->param[JAIDE_PARAM_WOUT], e->dyvec, 1.0f, 0.0f)) return 1;
+    phase_end(e, JAIDE_PHASE_HEAD);
     if (!gemm_atb(e->blas, d, m, (int)P, e->yfinal, e->dzvec, e->grad[JAIDE_PARAM_WOUT], 1.0f, 1.0f)) return 1;
     if (!gemm_ab(e->blas, (int)P, m, d, e->x0, e->param[JAIDE_PARAM_WMID0], e->front0, 1.0f, 0.0f)) return 1;
     if (!gemm_ab(e->blas, (int)P, m, d, e->yfinal, e->param[JAIDE_PARAM_WMID1], e->endf, 1.0f, 0.0f)) return 1;
@@ -1321,7 +1365,9 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
     k_input_backward<<<P, 256>>>(e->d_token, e->d_role, e->d_dist, e->x0, e->inv, e->dx0, e->grad[JAIDE_PARAM_EMB],
                                  e->grad[JAIDE_PARAM_EDIST], e->grad[JAIDE_PARAM_EROLE], e->hbuf);
     if (!check_cuda(cudaGetLastError(), "k_input_backward")) return 1;
+    phase_end(e, JAIDE_PHASE_BACKWARD);
     if (!gemm_atb(e->blas, m, d, (int)P, e->memdense, e->hbuf, e->grad[JAIDE_PARAM_WMEM], 1.0f, 1.0f)) return 1;
+    phase_begin(e, JAIDE_PHASE_REDUCE);
     float *grad_sumsq = e->host_nll + 3 * P;
     if (!check_cuda(cudaMemset(grad_sumsq, 0, sizeof(float)), "grad sumsq clear")) return 1;
     for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) {
@@ -1343,6 +1389,8 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
         }
         if (!check_cuda(cudaGetLastError(), "k_scale_grads")) return 1;
     }
+    phase_end(e, JAIDE_PHASE_REDUCE);
+    phase_begin(e, JAIDE_PHASE_SFD);
     e->opt_steps += 1;
     const float opt_bias = 1.0f - powf(e->opt_decay, (float)e->opt_steps);
     for (int i = 0; i < JAIDE_PARAM_COUNT; ++i) {
@@ -1356,6 +1404,8 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
         if (!check_cuda(cudaGetLastError(), "k_sfd_step")) return 1;
     }
     if (!check_cuda(cudaDeviceSynchronize(), "step sync")) return 1;
+    phase_end(e, JAIDE_PHASE_SFD);
+    phase_flush(e);
     if (stats != nullptr) {
         float *sums = e->host_nll;
         if (!check_cuda(cudaMemset(sums, 0, 2 * sizeof(float)), "stats clear")) return 1;
@@ -1368,6 +1418,13 @@ int jaide_cuda_step(void *engine, float lr, float weight_decay, jaide_step_stats
         stats->logdet = 0.0f;
         stats->positions = P;
     }
+    return 0;
+}
+
+int jaide_cuda_phase_times(void *engine, float *out, uint32_t count) {
+    Engine *e = engine_from(engine);
+    if (e == nullptr || out == nullptr) return 1;
+    for (uint32_t i = 0; i < count && i < JAIDE_PHASE_COUNT; ++i) out[i] = e->phase_ms[i];
     return 0;
 }
 
