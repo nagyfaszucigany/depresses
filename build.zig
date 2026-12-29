@@ -393,6 +393,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "jaide-unified-train", .path = "src/unified/main_train.zig" },
         .{ .name = "jaide-unified-generate", .path = "src/unified/main_generate.zig" },
         .{ .name = "jaide-unified-eval", .path = "src/unified/main_eval.zig" },
+        .{ .name = "jaide-unified-verify", .path = "src/unified/main_verify.zig" },
     };
     for (unified_programs) |program| {
         const executable = b.addExecutable(.{
@@ -405,6 +406,24 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(executable, .{});
         unified_step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
+    }
+
+    const unified_cuda_step = b.step("unified-cuda", "Build the unified CUDA engine binary with nvcc");
+    {
+        const nvcc = b.pathJoin(&.{ cuda_prefix, "bin", "nvcc" });
+        const compile = b.addSystemCommand(&.{
+            nvcc,              "-std=c++17", "-O3", "-arch=sm_100", "-lineinfo",
+            "--use_fast_math", "-o",
+        });
+        const output = compile.addOutputFileArg("jaide-unified-cuda");
+        compile.addArg("-I");
+        compile.addDirectoryArg(b.path("src/unified/cuda"));
+        compile.addFileArg(b.path("src/unified/cuda/kernels.cu"));
+        compile.addFileArg(b.path("src/unified/cuda/engine.cu"));
+        compile.addArg("-lcublas");
+        const install = b.addInstallFileWithDir(output, .bin, "jaide-unified-cuda");
+        unified_cuda_step.dependOn(&install.step);
+        unified_cuda_step.dependOn(unified_step);
     }
 
     const bench_deps = b.createModule(.{
